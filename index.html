@@ -1,0 +1,213 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex, nofollow">
+<title>まるたんぼう マップ（モック）</title>
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: "Hiragino Sans", "Yu Gothic", sans-serif; display: flex; height: 100vh; color: #2b2b2b; }
+  #side { width: 320px; padding: 14px; overflow-y: auto; border-right: 1px solid #ddd; background: #faf8f3; line-height: 1.6; letter-spacing: .04em; }
+  #map { flex: 1; }
+  h1 { font-size: 17px; margin: 0 0 10px; }
+  h2 { font-size: 13px; margin: 16px 0 6px; color: #555; }
+  .row { display: flex; align-items: center; gap: 6px; font-size: 13px; margin: 3px 0; }
+  .sw { width: 14px; height: 4px; border-radius: 2px; flex: none; }
+  .types button { border: 2px solid #ccc; background: #fff; border-radius: 16px; padding: 4px 10px; margin: 2px 2px 2px 0; cursor: pointer; font-size: 13px; }
+  .types button.on { color: #fff; }
+  #mode { margin-top: 6px; width: 100%; padding: 8px; font-size: 14px; border: 0; border-radius: 6px; background: #3b6e4f; color: #fff; cursor: pointer; }
+  #mode.on { background: #c0392b; }
+  .pin-item { font-size: 13px; padding: 6px 8px; border: 1px solid #e3ded2; background: #fff; border-radius: 6px; margin: 4px 0; cursor: pointer; }
+  .pin-item small { color: #777; display: block; }
+  .btns button { font-size: 12px; margin: 2px 4px 2px 0; padding: 4px 8px; cursor: pointer; }
+  .leaflet-container.adding { cursor: crosshair; }
+  .pop select, .pop textarea { width: 100%; margin: 3px 0; font: inherit; }
+  .dot { width: 18px; height: 18px; border-radius: 50%; border: 2px solid #fff; box-shadow: 0 0 3px rgba(0,0,0,.6); }
+  .note { font-size: 11px; color: #777; }
+</style>
+</head>
+<body>
+<div id="side">
+  <h1>まるたんぼう マップ <small style="font-weight:normal;color:#888">モック</small></h1>
+
+  <div class="note">学生による非公式の試作です。</div>
+
+  <h2>歩いた記録（GPX）</h2>
+  <div id="tracks"></div>
+  <div class="btns"><button onclick="document.getElementById('file').click()">GPXを追加</button></div>
+  <input id="file" type="file" accept=".gpx" multiple hidden>
+  <div class="note">GPXをこの画面にドロップしても追加できます。</div>
+
+  <h2>ピンの種類</h2>
+  <div class="types" id="types"></div>
+  <button id="mode">ピンを置くモード：オフ</button>
+  <div class="note">オンにして、地図の置きたい場所をクリックします。</div>
+
+  <h2>ピン一覧（<span id="count">0</span>）</h2>
+  <div id="pins"></div>
+  <div class="btns">
+    <button id="export">ピンを書き出し(JSON)</button>
+    <button id="clear">全ピン削除</button>
+  </div>
+  <div class="note">ピンはこのブラウザ内にだけ保存されます。</div>
+</div>
+<div id="map"></div>
+
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<script>
+const TYPES = {
+  hazard: { label: "ハザード", color: "#d62828" },
+  near:   { label: "ヒヤリハット", color: "#f4a100" },
+  injury: { label: "怪我", color: "#7b2cbf" },
+  memo:   { label: "メモ", color: "#457b9d" },
+};
+const TRACK_COLORS = ["#1b6ca8", "#2a9d8f", "#e76f51", "#6d597a", "#8a6d3b", "#c2185b"];
+const GPX_FILES = [
+  "gpx/yamap_2026-07-08_10_48.gpx",
+  "gpx/yamap_2026-09-12_10_02.gpx",
+  "gpx/yamap_2026-11-10_10_25.gpx",
+  "gpx/yamap_2026-11-11_09_47.gpx",
+];
+const JUMP_M = 300; // GPS jumps larger than this split the line
+
+const gsi = (id, ext = "png") => L.tileLayer(`https://cyberjapandata.gsi.go.jp/xyz/${id}/{z}/{x}/{y}.${ext}`, {
+  attribution: '<a href="https://maps.gsi.go.jp/development/ichiran.html">国土地理院</a>', maxZoom: 18,
+});
+const map = L.map("map", { layers: [], zoomControl: true }).setView([35.24, 134.25], 12);
+const base = { "標準": gsi("std"), "写真": gsi("seamlessphoto", "jpg"), "淡色": gsi("pale") };
+base["標準"].addTo(map);
+L.control.layers(base, null, { position: "topright" }).addTo(map);
+L.control.scale({ imperial: false }).addTo(map);
+
+// ---- tracks ----
+const trackLayers = [];
+function parseGpx(text, name) {
+  const doc = new DOMParser().parseFromString(text, "application/xml");
+  const pts = [...doc.querySelectorAll("trkpt")].map(p => ({
+    lat: +p.getAttribute("lat"), lon: +p.getAttribute("lon"),
+    t: p.querySelector("time")?.textContent,
+  }));
+  const label = doc.querySelector("trk > name")?.textContent || name;
+  return { label, pts };
+}
+function addTrack({ label, pts }) {
+  if (!pts.length) return;
+  const color = TRACK_COLORS[trackLayers.length % TRACK_COLORS.length];
+  const segs = [[]];
+  pts.forEach((p, i) => {
+    if (i && map.distance([pts[i-1].lat, pts[i-1].lon], [p.lat, p.lon]) > JUMP_M) segs.push([]);
+    segs[segs.length - 1].push([p.lat, p.lon]);
+  });
+  const group = L.featureGroup(segs.map(s => L.polyline(s, { color, weight: 4, opacity: .85 })));
+  group.addLayer(L.circleMarker([pts[0].lat, pts[0].lon], { radius: 6, color: "#fff", weight: 2, fillColor: "#2e7d32", fillOpacity: 1 }).bindTooltip("スタート"));
+  group.addTo(map);
+  const secs = pts[0].t && pts.at(-1).t ? (new Date(pts.at(-1).t) - new Date(pts[0].t)) / 1000 : 0;
+  const km = segs.reduce((a, s) => a + s.slice(1).reduce((b, c, i) => b + map.distance(s[i], c), 0), 0) / 1000;
+  const info = `${km.toFixed(1)}km` + (secs ? ` / ${Math.round(secs / 60)}分` : "");
+  const row = document.createElement("div");
+  row.className = "row";
+  row.innerHTML = `<input type="checkbox" checked><span class="sw" style="background:${color}"></span><span style="flex:1;cursor:pointer">${label}<br><small style="color:#777">${info}</small></span>`;
+  const [cb, , txt] = row.children;
+  cb.onchange = () => cb.checked ? group.addTo(map) : map.removeLayer(group);
+  txt.onclick = () => map.fitBounds(group.getBounds().pad(.2));
+  document.getElementById("tracks").append(row);
+  trackLayers.push(group);
+}
+async function loadInitial() {
+  for (const f of GPX_FILES) {
+    try { addTrack(parseGpx(await (await fetch(f)).text(), f)); } catch (e) { console.warn(f, e); }
+  }
+  if (trackLayers.length) map.fitBounds(L.featureGroup(trackLayers).getBounds().pad(.1));
+}
+async function addFiles(files) {
+  for (const f of files) addTrack(parseGpx(await f.text(), f.name));
+  if (trackLayers.length) map.fitBounds(L.featureGroup(trackLayers).getBounds().pad(.1));
+}
+document.getElementById("file").onchange = e => addFiles(e.target.files);
+addEventListener("dragover", e => e.preventDefault());
+addEventListener("drop", e => { e.preventDefault(); addFiles([...e.dataTransfer.files].filter(f => f.name.endsWith(".gpx"))); });
+
+// ---- pins ----
+const KEY = "marutanbou-pins-v1";
+let pins = JSON.parse(localStorage.getItem(KEY) || "[]");
+let curType = "hazard", adding = false;
+const markers = {};
+const save = () => localStorage.setItem(KEY, JSON.stringify(pins));
+
+const typesEl = document.getElementById("types");
+Object.entries(TYPES).forEach(([k, v]) => {
+  const b = document.createElement("button");
+  b.textContent = v.label; b.dataset.k = k;
+  b.onclick = () => { curType = k; paintTypes(); };
+  typesEl.append(b);
+});
+function paintTypes() {
+  [...typesEl.children].forEach(b => {
+    const on = b.dataset.k === curType, c = TYPES[b.dataset.k].color;
+    b.className = on ? "on" : "";
+    b.style.background = on ? c : "#fff"; b.style.borderColor = c;
+  });
+}
+paintTypes();
+
+const modeBtn = document.getElementById("mode");
+modeBtn.onclick = () => {
+  adding = !adding;
+  modeBtn.textContent = "ピンを置くモード：" + (adding ? "オン（地図をクリック）" : "オフ");
+  modeBtn.classList.toggle("on", adding);
+  map.getContainer().classList.toggle("adding", adding);
+};
+
+const fmt = iso => new Date(iso).toLocaleString("ja-JP", { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" });
+const esc = s => s.replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+
+function popupHtml(p) {
+  const opts = Object.entries(TYPES).map(([k, v]) => `<option value="${k}"${k === p.type ? " selected" : ""}>${v.label}</option>`).join("");
+  return `<div class="pop">
+    <select id="pt-${p.id}">${opts}</select>
+    <textarea id="pm-${p.id}" rows="3" placeholder="状況・対応など">${esc(p.memo)}</textarea>
+    <div class="note">${fmt(p.at)} / ${p.lat.toFixed(5)}, ${p.lon.toFixed(5)}</div>
+    <button onclick="savePin('${p.id}')">保存</button>
+    <button onclick="delPin('${p.id}')">削除</button>
+  </div>`;
+}
+function render() {
+  Object.values(markers).forEach(m => map.removeLayer(m));
+  for (const k in markers) delete markers[k];
+  pins.forEach(p => {
+    const icon = L.divIcon({ className: "", html: `<div class="dot" style="background:${TYPES[p.type].color}"></div>`, iconSize: [18, 18], iconAnchor: [9, 9] });
+    markers[p.id] = L.marker([p.lat, p.lon], { icon }).addTo(map).bindPopup(() => popupHtml(p));
+  });
+  document.getElementById("count").textContent = pins.length;
+  document.getElementById("pins").innerHTML = pins.slice().reverse().map(p =>
+    `<div class="pin-item" onclick="focusPin('${p.id}')"><b style="color:${TYPES[p.type].color}">● ${TYPES[p.type].label}</b> ${esc(p.memo).slice(0, 30)}<small>${fmt(p.at)}</small></div>`).join("");
+}
+window.savePin = id => {
+  const p = pins.find(x => x.id === id);
+  p.type = document.getElementById("pt-" + id).value;
+  p.memo = document.getElementById("pm-" + id).value;
+  save(); map.closePopup(); render();
+};
+window.delPin = id => { pins = pins.filter(x => x.id !== id); save(); map.closePopup(); render(); };
+window.focusPin = id => { const p = pins.find(x => x.id === id); map.setView([p.lat, p.lon], Math.max(map.getZoom(), 16)); markers[id].openPopup(); };
+
+map.on("click", e => {
+  if (!adding) return;
+  const p = { id: "p" + Date.now(), type: curType, memo: "", lat: e.latlng.lat, lon: e.latlng.lng, at: new Date().toISOString() };
+  pins.push(p); save(); render(); markers[p.id].openPopup();
+});
+document.getElementById("export").onclick = () => {
+  const gj = { type: "FeatureCollection", features: pins.map(p => ({ type: "Feature", geometry: { type: "Point", coordinates: [p.lon, p.lat] }, properties: { type: TYPES[p.type].label, memo: p.memo, at: p.at } })) };
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(new Blob([JSON.stringify(gj, null, 2)], { type: "application/geo+json" }));
+  a.download = "marutanbou-pins.geojson"; a.click();
+};
+document.getElementById("clear").onclick = () => { if (confirm("ピンを全部削除します。よろしいですか？")) { pins = []; save(); render(); } };
+
+render();
+loadInitial();
+</script>
+</body>
+</html>
