@@ -72,13 +72,22 @@ const GPX_FILES = [
 ];
 const JUMP_M = 300; // GPS jumps larger than this split the line
 
+// Chizu town and its surroundings; tiles outside are never requested
+const AREA = L.latLngBounds([35.15, 134.13], [35.34, 134.40]);
+const MIN_ZOOM = 12;
 const gsi = (id, ext = "png") => L.tileLayer(`https://cyberjapandata.gsi.go.jp/xyz/${id}/{z}/{x}/{y}.${ext}`, {
-  attribution: '<a href="https://maps.gsi.go.jp/development/ichiran.html">国土地理院</a>', maxZoom: 18,
+  attribution: '<a href="https://maps.gsi.go.jp/development/ichiran.html">国土地理院</a>', maxZoom: 18, bounds: AREA,
 });
-const map = L.map("map", { layers: [], zoomControl: true }).setView([35.24, 134.25], 12);
-const base = { "標準": gsi("std"), "写真": gsi("seamlessphoto", "jpg"), "淡色": gsi("pale") };
-base["標準"].addTo(map);
-L.control.layers(base, null, { position: "topright" }).addTo(map);
+const map = L.map("map", { layers: [], zoomControl: true, minZoom: MIN_ZOOM, maxBounds: AREA, maxBoundsViscosity: 1 }).setView([35.24, 134.25], 12);
+const osm = L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", {
+  attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>', maxZoom: 19, bounds: AREA,
+});
+const topo = L.tileLayer("https://{s}.tile.opentopomap.org/{z}/{x}/{y}.png", {
+  attribution: '&copy; OpenStreetMap, <a href="https://opentopomap.org">OpenTopoMap</a> (CC-BY-SA)', maxZoom: 18, maxNativeZoom: 17, bounds: AREA,
+});
+const base = { "シンプル": osm, "地形": topo, "航空写真": gsi("seamlessphoto", "jpg"), "国土地理院": gsi("std") };
+base["シンプル"].addTo(map);
+L.control.layers(base, null, { position: "topright", collapsed: false }).addTo(map);
 L.control.scale({ imperial: false }).addTo(map);
 
 // ---- tracks ----
