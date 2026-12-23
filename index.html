@@ -78,7 +78,7 @@ const MIN_ZOOM = 12;
 const gsi = (id, ext = "png") => L.tileLayer(`https://cyberjapandata.gsi.go.jp/xyz/${id}/{z}/{x}/{y}.${ext}`, {
   attribution: '<a href="https://maps.gsi.go.jp/development/ichiran.html">国土地理院</a>', maxZoom: 18, bounds: AREA,
 });
-const map = L.map("map", { layers: [], zoomControl: true, minZoom: MIN_ZOOM, maxBounds: AREA, maxBoundsViscosity: 1 }).setView([35.24, 134.25], 12);
+const map = L.map("map", { layers: [], zoomControl: true, minZoom: MIN_ZOOM, maxBounds: AREA, maxBoundsViscosity: 1, zoomSnap: 0.25 }).setView([35.24, 134.25], 12);
 const osm = L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", {
   attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>', maxZoom: 19, bounds: AREA,
 });
@@ -124,15 +124,27 @@ function addTrack({ label, pts }) {
   document.getElementById("tracks").append(row);
   trackLayers.push(group);
 }
+// Keep panning and zooming-out within the walked area
+function lockToTracks() {
+  if (!trackLayers.length) return;
+  const b = L.featureGroup(trackLayers).getBounds().pad(.1);
+  map.setMaxBounds(null);
+  map.options.minZoom = MIN_ZOOM;
+  map.fitBounds(b, { animate: false });
+  map.options.minZoom = map.getZoom();
+  map.setMaxBounds(map.getBounds());
+  map.fire("zoomlevelschange");
+}
+addEventListener("resize", () => setTimeout(lockToTracks, 250));
 async function loadInitial() {
   for (const f of GPX_FILES) {
     try { addTrack(parseGpx(await (await fetch(f)).text(), f)); } catch (e) { console.warn(f, e); }
   }
-  if (trackLayers.length) map.fitBounds(L.featureGroup(trackLayers).getBounds().pad(.1));
+  lockToTracks();
 }
 async function addFiles(files) {
   for (const f of files) addTrack(parseGpx(await f.text(), f.name));
-  if (trackLayers.length) map.fitBounds(L.featureGroup(trackLayers).getBounds().pad(.1));
+  lockToTracks();
 }
 document.getElementById("file").onchange = e => addFiles(e.target.files);
 addEventListener("dragover", e => e.preventDefault());
