@@ -40,6 +40,7 @@
   .dot { width: 26px; height: 26px; border-radius: 50%; border: 3px solid #fff; box-shadow: 0 0 5px rgba(0,0,0,.6); }
   .me { width: 18px; height: 18px; border-radius: 50%; background: #1a73e8; border: 3px solid #fff; box-shadow: 0 0 0 6px rgba(26,115,232,.25); }
   #toast { left: 50%; transform: translateX(-50%); top: calc(env(safe-area-inset-top) + 68px); background: #333; color: #fff; padding: 8px 14px; border-radius: 10px; font-size: 13px; width: max-content; max-width: 90vw; }
+  input.text { width: 100%; font: inherit; font-size: 16px; border: 1px solid #ccc; border-radius: 12px; padding: 10px; margin-top: 8px; }
   [hidden] { display: none !important; }
   @media (min-width: 800px) {
     .sheet { right: auto; top: 0; width: 360px; max-height: none; border-radius: 0; }
@@ -73,6 +74,19 @@
 <div id="menu" class="sheet" hidden>
   <div class="head"><b>まるたんぼう マップ</b><button class="close">閉じる</button></div>
   <div class="note">学生による非公式の試作です。</div>
+  <div id="share" hidden>
+    <h2>みんなと共有</h2>
+    <div class="note" id="status"></div>
+    <div id="joinBox">
+      <input id="name" class="text" placeholder="あなたの名前（任意）" maxlength="40">
+      <input id="key" class="text" type="password" placeholder="合言葉" autocomplete="off">
+      <button id="join" class="primary">共有に参加</button>
+    </div>
+    <div id="joined" hidden>
+      <button id="sync" class="wide">今すぐ更新</button>
+      <button id="leave" class="wide">この端末の共有をやめる</button>
+    </div>
+  </div>
   <h2>地図の種類</h2>
   <div class="grid" id="bases"></div>
   <h2>記録（<span id="count">0</span>）</h2>
@@ -84,7 +98,7 @@
   <h2>データ</h2>
   <button id="export" class="wide">記録を書き出す</button>
   <button id="clear" class="wide danger">全部の記録を削除</button>
-  <p class="note">記録はこの端末のブラウザ内にだけ保存されます。</p>
+  <p class="note" id="where">記録はこの端末のブラウザ内にだけ保存されます。</p>
 </div>
 
 <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
@@ -104,6 +118,7 @@ const GPX_FILES = [
   "gpx/yamap_2026-11-11_09_47.gpx",
 ];
 const JUMP_M = 300; // GPS jumps larger than this split the line
+const SHARE_URL = "https://script.google.com/macros/s/AKfycbwhVHzJrIzSwU3VZDbydAieyD04qedMxD0F5BkYMXob-YZ_i1gC2eq0nbjOekR24JOhwA/exec"; // Apps Script web app URL; sharing stays hidden while empty
 
 // Chizu town and its surroundings; tiles outside are never requested
 const AREA = L.latLngBounds([35.15, 134.13], [35.34, 134.40]);
@@ -252,7 +267,7 @@ const paintTypes = () => [...$("types").children].forEach(b => b.classList.toggl
 function openForm(pin) {
   editing = { ...pin };
   $("memo").value = pin.memo;
-  $("meta").textContent = fmt(pin.at);
+  $("meta").textContent = fmt(pin.at) + (pin.by ? `　記録：${pin.by}` : "");
   $("del").hidden = !pin.id;
   paintTypes();
   show("form");
@@ -260,40 +275,119 @@ function openForm(pin) {
 $("save").onclick = () => {
   editing.memo = $("memo").value.trim();
   if (editing.id) pins = pins.map(p => p.id === editing.id ? editing : p);
-  else pins.push({ ...editing, id: "p" + Date.now() });
-  save(); render(); show(null); toast("保存しました");
+  else pins.push(editing = { ...editing, id: crypto.randomUUID(), by: localStorage.getItem(NAME) || "" });
+  if (shared()) editing.dirty = true;
+  save(); render(); show(null); toast("保存しました"); sync();
 };
 $("del").onclick = () => {
   if (!confirm("この記録を削除しますか？")) return;
-  pins = pins.filter(p => p.id !== editing.id); save(); render(); show(null);
+  // Shared records stay as tombstones until the deletion reaches the spreadsheet
+  pins = shared() ? pins.map(p => p.id === editing.id ? { ...p, deleted: true, dirty: true } : p) : pins.filter(p => p.id !== editing.id);
+  save(); render(); show(null); sync();
 };
 
 function render() {
   markers.forEach(m => map.removeLayer(m));
-  markers = pins.map(p => {
+  const live = pins.filter(p => !p.deleted).sort((a, b) => a.at.localeCompare(b.at));
+  markers = live.map(p => {
     const icon = L.divIcon({ className: "", html: `<div class="dot" style="background:${TYPES[p.type].color}"></div>`, iconSize: [26, 26] });
     return L.marker([p.lat, p.lon], { icon }).addTo(map).on("click", () => { if (!placing) openForm(p); });
   });
-  $("count").textContent = pins.length;
-  $("pins").replaceChildren(...pins.slice().reverse().map(p => {
+  $("count").textContent = live.length;
+  $("pins").replaceChildren(...live.slice().reverse().map(p => {
     const b = document.createElement("button");
     b.className = "item";
-    b.textContent = `${TYPES[p.type].label}　${fmt(p.at)}　${p.memo.slice(0, 20)}`;
+    b.textContent = `${TYPES[p.type].label}　${fmt(p.at)}　${p.memo.slice(0, 20)}${p.by ? `（${p.by}）` : ""}`;
     b.style.borderLeft = `8px solid ${TYPES[p.type].color}`;
     b.onclick = () => { map.setView([p.lat, p.lon], Math.max(map.getZoom(), 17)); openForm(p); };
     return b;
   }));
-  if (!pins.length) $("pins").innerHTML = '<p class="note">まだありません。「＋ 記録する」から追加します。</p>';
+  if (!live.length) $("pins").innerHTML = '<p class="note">まだありません。「＋ 記録する」から追加します。</p>';
 }
 $("export").onclick = () => {
-  const gj = { type: "FeatureCollection", features: pins.map(p => ({ type: "Feature", geometry: { type: "Point", coordinates: [p.lon, p.lat] }, properties: { type: TYPES[p.type].label, memo: p.memo, at: p.at } })) };
+  const gj = { type: "FeatureCollection", features: pins.filter(p => !p.deleted).map(p => ({ type: "Feature", geometry: { type: "Point", coordinates: [p.lon, p.lat] }, properties: { type: TYPES[p.type].label, memo: p.memo, at: p.at } })) };
   const a = document.createElement("a");
   a.href = URL.createObjectURL(new Blob([JSON.stringify(gj, null, 2)], { type: "application/geo+json" }));
   a.download = "marutanbou-pins.geojson"; a.click();
 };
 $("clear").onclick = () => { if (confirm("記録を全部削除します。よろしいですか？")) { pins = []; save(); render(); } };
 
+// ---- sharing ----
+// Changes are kept on the device and resent until they arrive, because the forest has weak signal
+const PASS = "marutanbou-pass", NAME = "marutanbou-name";
+const shared = () => !!SHARE_URL && !!localStorage.getItem(PASS);
+let syncing = false, again = false;
+async function call(body) {
+  const res = await fetch(SHARE_URL, { method: "POST", body: JSON.stringify(body), signal: AbortSignal.timeout(20000) });
+  const data = await res.json();
+  if (!data.ok) throw new Error(data.error);
+  return data.pins;
+}
+function paintShare(msg) {
+  $("share").hidden = !SHARE_URL;
+  $("joinBox").hidden = shared();
+  $("joined").hidden = !shared();
+  $("clear").hidden = shared();
+  const waiting = pins.filter(p => p.dirty).length;
+  $("status").textContent = msg || (shared() ? (waiting ? `未送信 ${waiting}件` : "共有中") : "合言葉を入れると、記録がみんなと共有されます。");
+  if (shared()) $("where").textContent = "記録はこの端末と、共有のスプレッドシートに保存されます。";
+}
+async function sync() {
+  if (!shared()) return paintShare();
+  if (syncing) return again = true;
+  syncing = true;
+  const key = localStorage.getItem(PASS);
+  try {
+    paintShare("更新中…");
+    for (const p of pins.filter(p => p.dirty)) {
+      const { dirty, ...pin } = p;
+      await call({ key, action: "save", pin });
+      // An edit made while sending replaces the object, so it stays dirty
+      if (pins.includes(p)) delete p.dirty;
+    }
+    const remote = await call({ key, action: "list" });
+    if (!shared()) return paintShare();
+    const waiting = pins.filter(p => p.dirty);
+    pins = [...remote.filter(r => !waiting.some(w => w.id === r.id)), ...waiting];
+    save(); render(); paintShare();
+  } catch (e) {
+    save();
+    paintShare(e.message === "auth" ? "合言葉が違います。共有をやめて、入れ直してください。" : "送受信できませんでした。電波がある場所で自動で再送します。");
+  } finally {
+    syncing = false;
+    if (again) { again = false; sync(); }
+  }
+}
+$("join").onclick = async () => {
+  const key = $("key").value.trim();
+  if (!key) return toast("合言葉を入れてください");
+  if (pins.length && !confirm(`この端末の記録${pins.length}件も共有されます。参加しますか？`)) return;
+  $("join").disabled = true;
+  try {
+    await call({ key, action: "list" });
+    localStorage.setItem(PASS, key);
+    localStorage.setItem(NAME, $("name").value.trim());
+    pins.forEach(p => { p.dirty = true; p.by ??= $("name").value.trim(); });
+    save(); $("key").value = ""; sync();
+  } catch (e) {
+    toast(e.message === "auth" ? "合言葉が違います" : "接続できませんでした");
+  } finally {
+    $("join").disabled = false;
+  }
+};
+$("sync").onclick = sync;
+$("leave").onclick = () => {
+  if (!confirm("共有をやめます。この端末に表示中の記録は残ります。")) return;
+  localStorage.removeItem(PASS);
+  $("where").textContent = "記録はこの端末のブラウザ内にだけ保存されます。";
+  paintShare();
+};
+addEventListener("online", sync);
+document.addEventListener("visibilitychange", () => { if (!document.hidden) sync(); });
+setInterval(() => { if (!document.hidden) sync(); }, 60000);
+
 render();
+sync();
 show(wide.matches ? "menu" : null);
 loadInitial();
 </script>
